@@ -11,9 +11,13 @@ both updated in place.
 1. **Session route (`build_route`).** The session's camera trajectory (poses, Sim3-transformed into
    the canonical frame) is turned into a route sub-graph: **Taubin smooth** → **arc-length resample
    at 1 m** (`--spacing`) → one `RouteNode` per sample + **sequential edges**. Each node records its
-   `session` + sequence index in a `SourceRef`.
+   `session` + sequence index + source `frame` in a `SourceRef`, and its `image` is that frame's
+   camera image (nearest trajectory sample along the arc; images are the session's sorted
+   `*.png`/`*.jpg` files, passed by `scene_merge_route.py`). Node shape: see stage 3.1.
 2. **Absorb (append-only).** `RouteGraph.absorb` appends the new nodes and edges to the persistent
    graph — **no node is moved or merged**, and ids are stable, so object attachments never remap.
+   A duplicate node id raises (it means the same session was merged twice); duplicate edges are
+   ignored when computing path lengths.
 3. **Proximity edges.** `RouteGraph.add_proximity_edges(radius, min_seq_gap)` links any node pair
    within `--r-connect` over the **whole** graph: this adds both *intra-session loop closures* (a
    trajectory revisiting a place joins its two passes) and *cross-session fusion* (parallel

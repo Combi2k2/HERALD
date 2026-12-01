@@ -51,6 +51,9 @@ def main() -> None:
     p.add_argument("--iterative", action="store_true",
                     help="resolve one destination at a time (plan_route_iterative) instead of "
                          "one-shot (plan_route) -- see pipeline.py's docstring for the tradeoff")
+    p.add_argument("--no-goal-objects", action="store_true",
+                    help="end stops at area centres (old behaviour) instead of at the "
+                         "query-matching object, with that object's image")
     p.add_argument("--out", type=Path, default=None, help="optional: dump the plan as JSON")
     args = p.parse_args()
 
@@ -82,7 +85,8 @@ def main() -> None:
         distance_fn_factory = None
 
     common = dict(graph=graph, route=route, encoder=encoder, robot_pos=robot_pos,
-                  requester_pos=requester_pos, model=args.model, beta=beta, k=k)
+                  requester_pos=requester_pos, model=args.model, beta=beta, k=k,
+                  goal_objects=not args.no_goal_objects)
     if args.iterative:
         result = plan_route_iterative(args.query, **common, distance_fn_factory=distance_fn_factory)
     else:
@@ -101,6 +105,15 @@ def main() -> None:
             print(f"  -> area {entry}  {node.name if node else '?'}")
     print(f"\npath: {len(result.path_nodes)} nav nodes, {result.path_length_m:.1f}m total", flush=True)
 
+    waypoints = result.waypoints
+    print(f"waypoints: {len(waypoints)} ({sum(w['type'] == 'poi' for w in waypoints)} stops), "
+          f"{sum(w['image'] is not None for w in waypoints)} with an image", flush=True)
+    for w in waypoints:
+        if w["type"] == "poi":
+            obj = next((r for r in w["refs"][1:] if r["assigned_by"] == "scene_graph"), None)
+            name = by_uid[int(obj["assigned_id"])].name if obj and int(obj["assigned_id"]) in by_uid else "-"
+            print(f"  stop {w['id']}: goal object {name!r}, image {w['image']}", flush=True)
+
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({
@@ -110,6 +123,7 @@ def main() -> None:
             "stops": result.stops,
             "path_nodes": result.path_nodes,
             "path_length_m": result.path_length_m,
+            "waypoints": waypoints,
         }, indent=2))
         print(f"-> {args.out}", flush=True)
 

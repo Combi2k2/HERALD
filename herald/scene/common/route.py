@@ -1,5 +1,12 @@
 """Route graph: a persistent, navigable node+edge lattice over the scene. Str-keyed nodes
-(distinct from the int-uid SceneNode); a `poi` node references a SceneNode via `poi_uid`."""
+(distinct from the int-uid SceneNode).
+
+RouteNode is also the plan's waypoint format handed to the controller -- one shape for every
+condition. The controller reads `type` (nav = pass through, poi = semantic stop; the goal is the
+last poi), `pos` and `image`, either of which may be null (point goal, image goal, or both).
+`refs` is provenance only: a nav node's walkthrough/seq/frame, or a poi's scene-graph item
+(assigned_by="scene_graph", assigned_id=<uid>). A node without `pos` (e.g. a goal given only as a
+user photo) can appear in a plan but never inside a RouteGraph, whose distances need positions."""
 
 from __future__ import annotations
 
@@ -15,27 +22,40 @@ from herald.scene.common.source import SourceRef
 
 RouteNodeType = Literal["nav", "poi"]
 RouteEdgeSource = Literal["osm", "trajectory", "derived"]
+SCENE_GRAPH_REF = "scene_graph"
 
 
 @dataclass
 class RouteNode:
     id: str
-    pos: Vec3
+    pos: Vec3 | None
     type: RouteNodeType = "nav"
     refs: list[SourceRef] = field(default_factory=list)
-    poi_uid: int | None = None
+    image: str | None = None
 
     def __post_init__(self) -> None:
-        self.pos = Vec3(self.pos)
+        self.pos = None if self.pos is None else Vec3(self.pos)
+
+    @property
+    def scene_uid(self) -> int | None:
+        """The scene-graph item this node stands for (poi nodes), from its refs."""
+        r = next((r for r in self.refs if r.assigned_by == SCENE_GRAPH_REF), None)
+        return int(r.assigned_id) if r is not None else None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "pos": self.pos.tolist(), "type": self.type,
-                "refs": [r.to_dict() for r in self.refs], "poi_uid": self.poi_uid}
+        return {"id": self.id, "type": self.type,
+                "pos": None if self.pos is None else self.pos.tolist(),
+                "image": self.image, "refs": [r.to_dict() for r in self.refs]}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RouteNode:
-        return cls(d["id"], Vec3(d["pos"]), d.get("type", "nav"),
-                   [SourceRef.from_dict(r) for r in d.get("refs", [])], d.get("poi_uid"))
+        refs = [SourceRef.from_dict(r) for r in d.get("refs", [])]
+        uid = d.get("poi_uid")   # legacy route.json: scene link was its own field, now a ref
+        if uid is not None and not any(r.assigned_by == SCENE_GRAPH_REF for r in refs):
+            refs.append(SourceRef(SCENE_GRAPH_REF, str(uid)))
+        pos = d.get("pos")
+        return cls(d["id"], None if pos is None else Vec3(pos), d.get("type", "nav"), refs,
+                   d.get("image"))
 
 
 @dataclass
@@ -56,10 +76,23 @@ class RouteGraph:
     def __init__(self, nodes: list[RouteNode] | None = None, edges: list[RouteEdge] | None = None):
         self.nodes: list[RouteNode] = nodes or []
         self.edges: list[RouteEdge] = edges or []
+        self._check_placed(self.nodes)
+
+    @staticmethod
+    def _check_placed(nodes: list[RouteNode]) -> None:
+        bad = [n.id for n in nodes if n.pos is None]
+        if bad:
+            raise ValueError(f"route graph nodes need a position: {bad[:5]}")
 
     def absorb(self, other: RouteGraph) -> None:
         """Append another route graph's nodes and edges (no fusion; ids stay stable). Call
         add_proximity_edges afterwards to link the newly-absorbed nodes to the rest."""
+        self._check_placed(other.nodes)
+        have = {n.id for n in self.nodes}
+        dup = [n.id for n in other.nodes if n.id in have]
+        if dup:
+            raise ValueError(f"{len(dup)} node id(s) already in the route graph (session merged "
+                             f"twice?): {dup[:5]}")
         self.nodes.extend(other.nodes)
         self.edges.extend(other.edges)
 
@@ -96,7 +129,10 @@ class RouteGraph:
         from scipy.sparse import csr_matrix
         idx = {n.id: i for i, n in enumerate(self.nodes)}
         pos = np.array([n.pos for n in self.nodes], np.float32)
-        ij = np.array([(idx[e.source_id], idx[e.target_id]) for e in self.edges], np.int64).reshape(-1, 2)
+        # one entry per undirected pair: csr_matrix SUMS duplicate entries, so a repeated edge
+        # (old route files merged a session twice) would otherwise multiply its length
+        pairs = {tuple(sorted((idx[e.source_id], idx[e.target_id]))) for e in self.edges}
+        ij = np.array(sorted(p for p in pairs if p[0] != p[1]), np.int64).reshape(-1, 2)
         w = np.linalg.norm(pos[ij[:, 0]] - pos[ij[:, 1]], axis=1) if len(ij) else np.zeros(0)
         rows = np.concatenate([ij[:, 0], ij[:, 1]]) if len(ij) else np.zeros(0, np.int64)
         cols = np.concatenate([ij[:, 1], ij[:, 0]]) if len(ij) else np.zeros(0, np.int64)
@@ -188,7 +224,8 @@ class RouteGraph:
         """Register a POI route-node for a SceneNode (e.g. an area) at `pos`, wired into the nav
         graph via an edge to its nearest existing nav-node -- a POI with no edge would be
         unreachable by shortest_path_nodes. `id` must be unique among this graph's node ids."""
-        node = RouteNode(id=id, pos=Vec3(pos), type="poi", poi_uid=scene_uid)
+        node = RouteNode(id=id, pos=Vec3(pos), type="poi",
+                         refs=[SourceRef(SCENE_GRAPH_REF, str(scene_uid))])
         self.nodes.append(node)
         nearest = self.nearest_node(pos, type="nav")
         if nearest is not None:

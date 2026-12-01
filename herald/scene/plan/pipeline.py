@@ -8,14 +8,16 @@ experiments/planner-eval-01/idea.md).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 import numpy as np
 
 from herald.scene.common.graph import SceneGraph, SceneNode
 from herald.scene.common.route import RouteGraph
+from herald.scene.common.source import SourceRef
 from herald.scene.plan.descent import DEFAULT_BETA, DEFAULT_SIGMA, descend
+from herald.scene.plan.goal import Goal, resolve_goals
 from herald.scene.plan.order import DONE_ID, REQUESTER_ID, order_route, pick_next_stop, real_contains
 
 
@@ -26,6 +28,13 @@ class PlanResult:
     stops: list[str]                      # resolved route-node ids, one per sequence entry
     path_nodes: list[str]                 # full nav-node path visiting every stop in order
     path_length_m: float
+    waypoints: list[dict[str, Any]] = field(default_factory=list)  # path as RouteNode dicts --
+    # the controller-facing output: {id, type nav|poi, pos|null, image|null, refs}
+
+
+def _waypoints(route: RouteGraph, path: list[str]) -> list[dict[str, Any]]:
+    by_id = {n.id: n for n in route.nodes}
+    return [by_id[i].to_dict() for i in path if i in by_id]
 
 
 def _area_text(n: SceneNode, graph_by_uid: dict[int, SceneNode] | None = None) -> str:
@@ -50,12 +59,18 @@ def nearest_area_desc(pos, areas: list[SceneNode]) -> str | None:
 
 
 def _resolve_stops_and_path(sequence: list, by_uid: dict[int, SceneNode], route: RouteGraph,
-                             requester_pos, robot_pos) -> tuple[list[str], list[str], float]:
+                             requester_pos, robot_pos, goals: dict[int, Goal] | None = None
+                             ) -> tuple[list[str], list[str], float]:
     """Shared by plan_route() and plan_route_iterative(): turn a sequence of area uids /
     REQUESTER_ID into POI route-nodes, then the actual nav-graph path + length visiting them in
     order. `by_uid` must cover every uid the sequence can contain -- plan_route() passes just its
     one shortlist (fixed for the whole call); plan_route_iterative() must pass the full graph's
-    areas, since each step can draw from a DIFFERENT shortlist."""
+    areas, since each step can draw from a DIFFERENT shortlist.
+
+    `goals` (resolve_goals()): a stop whose area has a Goal is placed at the goal OBJECT (not the
+    area centre), gets that object's best-view image, and a second scene_graph ref naming the
+    object (metadata: session/frame/bbox). Its id is poi_<area>_o<object> so it never collides
+    with a plain area-centre poi_<area> left on a reused route graph."""
     stops: list[str] = []
     for entry in sequence:
         if entry == REQUESTER_ID:
@@ -65,9 +80,15 @@ def _resolve_stops_and_path(sequence: list, by_uid: dict[int, SceneNode], route:
             if node is None or node.geom is None:
                 continue
             pos = node.geom.offset
-        poi_id = f"poi_{entry}"
+        goal = goals.get(entry) if goals else None
+        poi_id = f"poi_{entry}" if goal is None else f"poi_{entry}_o{goal.object_uid}"
+        if goal is not None:
+            pos = goal.pos
         if not any(n.id == poi_id for n in route.nodes):
-            route.add_poi(poi_id, entry if isinstance(entry, int) else -1, pos)
+            poi = route.add_poi(poi_id, entry if isinstance(entry, int) else -1, pos)
+            if goal is not None:
+                poi.image = goal.image
+                poi.refs.append(SourceRef("scene_graph", str(goal.object_uid), metadata=goal.metadata))
         stops.append(poi_id)
 
     start = route.nearest_node(robot_pos, type="nav")
@@ -90,7 +111,7 @@ def plan_route(query: str, graph: SceneGraph, route: RouteGraph, encoder, *, rob
                 requester_pos, model: str, beta: float = DEFAULT_BETA, sigma: float = DEFAULT_SIGMA,
                 k: int = 5, node_emb: dict[int, np.ndarray] | None = None,
                 distance_fn: Callable[[object], float] | None = None,
-                use_landmark_desc: bool = False) -> PlanResult:
+                use_landmark_desc: bool = False, goal_objects: bool = False) -> PlanResult:
     """encoder: a services.embeddings.Encoder (area text -> embedding, MiniLM by default
     elsewhere in this codebase). node_emb, if given, skips re-encoding every area on every
     call -- pass a precomputed {uid: embedding} dict when planning many queries against the
@@ -100,7 +121,9 @@ def plan_route(query: str, graph: SceneGraph, route: RouteGraph, encoder, *, rob
     the X" (nearest_area_desc()) instead of raw [x,y,z] in the order_route() prompt -- despite
     seeming like an obvious improvement, this measurably HURT oracle-ordering coverage in
     controlled testing (0.794/0.600 -> ~0.53/0.25, see planner-eval-01/result.md's addendum), so
-    it defaults to OFF (raw positions) until that regression is root-caused."""
+    it defaults to OFF (raw positions) until that regression is root-caused. goal_objects: end
+    each stop at the query-matching object inside its area, with that object's image (see
+    herald.scene.plan.goal); off by default so the eval harness's stop ids stay poi_<area>."""
     areas = [n for n in graph.nodes if n.level == "area" and n.geom is not None]
     graph_by_uid = {n.uid: n for n in graph.nodes}
     if node_emb is None:
@@ -117,9 +140,12 @@ def plan_route(query: str, graph: SceneGraph, route: RouteGraph, encoder, *, rob
                             graph_by_uid=graph_by_uid)
 
     by_uid = {n.uid: n for n in shortlist}
-    stops, full_path, total = _resolve_stops_and_path(sequence, by_uid, route, requester_pos, robot_pos)
+    goals = resolve_goals(query, sequence, graph_by_uid, route, encoder) if goal_objects else None
+    stops, full_path, total = _resolve_stops_and_path(sequence, by_uid, route, requester_pos,
+                                                       robot_pos, goals)
     return PlanResult(shortlist=shortlist, sequence=sequence, stops=stops,
-                       path_nodes=full_path, path_length_m=total)
+                       path_nodes=full_path, path_length_m=total,
+                       waypoints=_waypoints(route, full_path))
 
 
 def _progress_desc(sequence: list, graph_by_uid: dict[int, SceneNode]) -> str:
@@ -140,7 +166,8 @@ def plan_route_iterative(query: str, graph: SceneGraph, route: RouteGraph, encod
                           sigma: float = DEFAULT_SIGMA, k: int = 5,
                           node_emb: dict[int, np.ndarray] | None = None,
                           distance_fn_factory: Callable[[object], Callable[[object], float]] | None = None,
-                          max_steps: int = 8, use_landmark_desc: bool = False) -> PlanResult:
+                          max_steps: int = 8, use_landmark_desc: bool = False,
+                          goal_objects: bool = False) -> PlanResult:
     """User-directed alternative to plan_route()'s one-shot full-sequence call: resolve ONE
     destination at a time (herald.scene.plan.order.pick_next_stop()), re-augmenting the prompt
     with a running "already visited" summary and re-running descend() each step, until the LLM
@@ -185,6 +212,9 @@ def plan_route_iterative(query: str, graph: SceneGraph, route: RouteGraph, encod
         sequence.append(entry)
         cur_pos = requester_pos if entry == REQUESTER_ID else graph_by_uid[entry].geom.offset
 
-    stops, full_path, total = _resolve_stops_and_path(sequence, graph_by_uid, route, requester_pos, robot_pos)
+    goals = resolve_goals(query, sequence, graph_by_uid, route, encoder) if goal_objects else None
+    stops, full_path, total = _resolve_stops_and_path(sequence, graph_by_uid, route, requester_pos,
+                                                       robot_pos, goals)
     return PlanResult(shortlist=last_shortlist, sequence=sequence, stops=stops,
-                       path_nodes=full_path, path_length_m=total)
+                       path_nodes=full_path, path_length_m=total,
+                       waypoints=_waypoints(route, full_path))

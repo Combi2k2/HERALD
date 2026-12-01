@@ -48,11 +48,18 @@ sim3_<T>.json      per-session Sim3                              [2.2 writes]
 scene.rrd          Rerun recording                               [2.7 writes]
 ```
 
+## Phase 3 — Query-time planning (`herald/scene/plan/`, `scripts/scene_plan.py`)
+
+| stage | name | module |
+|-------|------|--------|
+| 3.1 | Plan output (waypoints for the controller) | `plan/pipeline.py`, `plan/goal.py` |
+
 ## Shared data model (`herald/scene/common/`)
 
 - `SceneNode` — int `uid`, `level`, `parent`/`children`, a `Geometry` (polygon/point/OBB), label
   `votes`/`name`/`desc`, evidence `supp`/`conf`, `refs` (`SourceRef` per contributing source),
   embedding refs, and free-form `attrs`. `SceneObject` (recon) is a thin `SceneNode` subclass.
-- `RouteGraph` — persistent node+edge lattice; `RouteNode` carries a `Vec3` position and a
-  `SourceRef` (session + sequence index). See stage 2.4.
+- `RouteGraph` — persistent node+edge lattice. `RouteNode` = `{id, type: nav|poi, pos, image,
+  refs}`; `pos`/`image` may be `None` (nodes stored in a `RouteGraph` must have a `pos`). The same
+  shape is the planner's `waypoints` output. See stages 2.4 and 3.1.
 - `SourceRef` — one provenance record: `assigned_by`, `assigned_id`, `supp`, `conf`, `metadata`.

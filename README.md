@@ -151,6 +151,26 @@ ordered sequence: [584]
 path: 64 nav nodes, 71.5m total
 ```
 
+With `--out plan.json` the plan is saved for a robot controller to follow. Its `waypoints` list
+is the whole path, start to goal. Every waypoint has the same shape:
+
+```json
+{"id": "poi_619_o357", "type": "poi", "pos": [12.3, -4.1, 0.0],
+ "image": ".../image_lcam_front/001124_lcam_front.png",
+ "refs": [{"assigned_by": "scene_graph", "assigned_id": "619"},
+          {"assigned_by": "scene_graph", "assigned_id": "357",
+           "metadata": {"session": "P0000", "frame": 1124, "bbox": [...]}}]}
+```
+
+- `type` is `nav` (a point to pass through) or `poi` (a stop the request asked for). The last
+  `poi` is the goal.
+- `pos` is where to go; `image` is what the camera should see there. Either can be `null`.
+- A `nav` image is the camera frame taken at that spot; a `poi` image is the frame where the
+  chosen object (here, a bench) was seen best.
+- `refs` only say where the node came from. A controller does not need them.
+
+Full description: [`docs/stage_3_1_plan_output.md`](docs/stage_3_1_plan_output.md).
+
 ### 6. See it
 
 ```bash

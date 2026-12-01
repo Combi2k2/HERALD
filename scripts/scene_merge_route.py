@@ -44,7 +44,11 @@ def main() -> None:
     T = Sim3(s=d["scale"], R=np.asarray(d["R"]), t=np.asarray(d["t"]))
     pos = T.apply(pos).astype(np.float32)
 
-    new = build_route(pos, session=args.session, spacing=args.spacing)
+    images = sorted(img_dir.glob("*.png")) or sorted(img_dir.glob("*.jpg"))  # same order as recon
+    if images and len(images) != len(pos):
+        print(f"warning: {len(images)} images vs {len(pos)} poses in {img_dir}", flush=True)
+    new = build_route(pos, session=args.session, spacing=args.spacing,
+                      images=[str(f) for f in images] or None)
     route = RouteGraph.from_json(args.route) if args.route.exists() else RouteGraph()
     route.absorb(new)
     min_gap = int(round(args.r_connect / max(args.spacing, 1e-6))) + 1
